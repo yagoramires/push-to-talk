@@ -1,5 +1,6 @@
 import type { AiProgress, AiStatus, Hardware } from '../shared/api'
 import { LLM_BY_TIER, PRON_MODEL, STT_BASE, type ModelFile } from '../shared/models'
+import { assertModelSize, createProgress } from '../shared/setup'
 import type { TextFs } from '../shared/text-fs'
 import { chooseMobileSetup } from './tier'
 
@@ -57,23 +58,14 @@ export function createMobileSetup(o: MobileSetupDeps): {
   }
 
   async function run(onProgress: (p: AiProgress) => void): Promise<AiStatus> {
-    // One event per whole percent, like the desktop.
-    const step = (phase: AiProgress['phase'], message: string): ((p: number) => void) => {
-      let last = -1
-      const f = (p: number): void => {
-        const percent = Math.floor(p)
-        if (percent !== last) onProgress({ phase, percent: (last = percent), message })
-      }
-      f(0)
-      return f
-    }
+    const progress = createProgress(onProgress)
     try {
       // Without it the browser may evict the cached models when space runs low.
       const persisted = await o.persist().catch(() => false)
       const hardware = await o.detect()
 
-      await o.models.download(STT_BASE, step('stt', 'Baixando o reconhecimento de fala…'))
-      step('benchmark', 'Medindo a velocidade do celular…')
+      await o.models.download(STT_BASE, progress.step('stt', 'Baixando o reconhecimento de fala…'))
+      progress.step('benchmark', 'Medindo a velocidade do celular…')
       const rtf = await o.models.benchmark()
       const choice = chooseMobileSetup(hardware, rtf)
       console.info(
@@ -89,19 +81,15 @@ export function createMobileSetup(o: MobileSetupDeps): {
       if (choice.pronunciation)
         await o.models.download(
           PRON_MODEL,
-          step('pronunciation', 'Baixando a avaliação de pronúncia…')
+          progress.step('pronunciation', 'Baixando a avaliação de pronúncia…')
         )
 
       if (choice.llm) {
-        const llm = step('llm', 'Baixando o modelo de linguagem…')
+        const llm = progress.step('llm', 'Baixando o modelo de linguagem…')
         if ((await o.fs.size(GGUF)) === undefined) {
           const part = `${GGUF}.part`
           await o.gguf(LLM, part, llm)
-          const size = (await o.fs.size(part)) ?? 0
-          if (Math.abs(size - LLM.bytes) > LLM.bytes * 0.01) {
-            await o.fs.remove(part)
-            throw new Error(`o arquivo do modelo veio com tamanho inesperado (${size} bytes)`)
-          }
+          await assertModelSize((await o.fs.size(part)) ?? 0, LLM, () => o.fs.remove(part))
           await o.fs.rename(part, GGUF)
         }
       }
@@ -114,13 +102,9 @@ export function createMobileSetup(o: MobileSetupDeps): {
       }
       await o.fs.write(`${STATE}.tmp`, JSON.stringify(state))
       await o.fs.rename(`${STATE}.tmp`, STATE)
-      onProgress({ phase: 'done', percent: 100, message: 'IA pronta.' })
+      progress.done()
     } catch (e) {
-      onProgress({
-        phase: 'error',
-        percent: 0,
-        message: `Falha ao preparar a IA: ${e instanceof Error ? e.message : String(e)}`
-      })
+      progress.fail(e)
     }
     return status()
   }

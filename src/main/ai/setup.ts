@@ -5,6 +5,7 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { ReadableStream } from 'node:stream/web'
 import type { AiProgress, AiStatus, Hardware, Tier } from '../../shared/api'
+import { assertModelSize, createProgress } from '../../shared/setup'
 import { fetchVocab, pronunciationModelReady } from './pronunciation'
 import { configureModels, modelsConfig, sttModelFile } from './stt'
 import {
@@ -61,53 +62,38 @@ export function createAiSetup(o: {
     tier: Tier | undefined,
     onProgress: (p: AiProgress) => void
   ): Promise<AiStatus> {
-    // One event per whole percent: a 5 GB download yields ~100 IPC messages, not one per chunk.
-    const step = (phase: AiProgress['phase'], message: string): ((p: number) => void) => {
-      let last = -1
-      return (p) => {
-        const percent = Math.floor(p)
-        if (percent !== last) onProgress({ phase, percent: (last = percent), message })
-      }
-    }
+    const progress = createProgress(onProgress)
     await mkdir(o.modelsDir, { recursive: true })
     configureModels(o.modelsDir, true)
     try {
       const hardware = await o.detect()
 
-      const stt = step('stt', 'Baixando o reconhecimento de fala…')
-      stt(0)
+      const stt = progress.step('stt', 'Baixando o reconhecimento de fala…')
       await o.downloader.hf(STT_MODEL, stt)
 
-      step('benchmark', 'Medindo a velocidade do computador…')(0)
+      progress.step('benchmark', 'Medindo a velocidade do computador…')
       const rtf = await o.benchmark()
 
       const chosen = tier ?? chooseTier(hardware, rtf)
       const sttRepo = STT_BY_TIER[chosen]
       if (sttRepo !== STT_MODEL) {
-        const big = step('stt', 'Baixando o reconhecimento de fala mais preciso…')
-        big(0)
+        const big = progress.step('stt', 'Baixando o reconhecimento de fala mais preciso…')
         await o.downloader.hf(sttRepo, big)
       }
 
       const pron = pronunciationEnabled(rtf)
       if (pron) {
-        const p = step('pronunciation', 'Baixando a avaliação de pronúncia…')
-        p(0)
+        const p = progress.step('pronunciation', 'Baixando a avaliação de pronúncia…')
         await o.downloader.hf(PRON_MODEL, p)
       }
 
       const m = LLM_BY_TIER[chosen]
       const dest = join(o.modelsDir, m.file)
-      const llm = step('llm', 'Baixando o modelo de linguagem…')
-      llm(0)
+      const llm = progress.step('llm', 'Baixando o modelo de linguagem…')
       if (!existsSync(dest)) {
         const part = `${dest}.part`
         await o.downloader.gguf(m, part, llm)
-        const { size } = await stat(part)
-        if (Math.abs(size - m.bytes) > m.bytes * 0.01) {
-          await rm(part, { force: true })
-          throw new Error(`o arquivo do modelo veio com tamanho inesperado (${size} bytes)`)
-        }
+        await assertModelSize((await stat(part)).size, m, () => rm(part, { force: true }))
         await rename(part, dest)
       }
 
@@ -128,13 +114,9 @@ export function createAiSetup(o: {
           await rm(join(o.modelsDir, repo), { recursive: true, force: true }).catch(() => {})
         }
       }
-      onProgress({ phase: 'done', percent: 100, message: 'IA pronta.' })
+      progress.done()
     } catch (e) {
-      onProgress({
-        phase: 'error',
-        percent: 0,
-        message: `Falha ao preparar a IA: ${e instanceof Error ? e.message : String(e)}`
-      })
+      progress.fail(e)
     } finally {
       configureModels(o.modelsDir, false)
     }
