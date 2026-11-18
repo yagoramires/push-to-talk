@@ -1,4 +1,4 @@
-import type { TextFs } from './fs'
+import type { TextFs } from '../shared/text-fs'
 
 const show = (a: unknown): string => {
   if (typeof a === 'string') return a

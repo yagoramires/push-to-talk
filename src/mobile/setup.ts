@@ -1,6 +1,6 @@
 import type { AiProgress, AiStatus, Hardware } from '../shared/api'
 import { LLM_BY_TIER, PRON_MODEL, STT_BASE, type ModelFile } from '../shared/models'
-import type { TextFs } from './fs'
+import type { TextFs } from '../shared/text-fs'
 import { chooseMobileSetup } from './tier'
 
 export type MobileSetupDeps = {

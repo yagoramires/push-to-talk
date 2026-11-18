@@ -1,9 +1,10 @@
-import { randomUUID } from 'node:crypto'
 import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { app, ipcMain, shell, systemPreferences } from 'electron'
-import type { AiStatus, AppApi, AppState, Sample, Tier } from '../shared/api'
-import type { ProfileProgress } from '../shared/progress'
+import type { AiStatus, AppApi, Sample, Tier } from '../shared/api'
+import { createSamples, SAMPLES_DIR } from '../shared/samples'
+import { createAppState, createStore } from '../shared/store'
+import { transcribeClip } from '../shared/transcribe'
 import { decodeWav } from '../shared/wav'
 import { loadCourse } from './content/load-course'
 import { configureModels, createTranscriber } from './ai/stt'
@@ -13,22 +14,24 @@ import { detectHardware } from './ai/hardware'
 import { createAiSetup, createDownloader } from './ai/setup'
 import { LLM_BY_TIER, STT_BY_TIER } from './ai/tiers'
 import { resourcePaths } from './self-check'
-import { createSamples } from './samples'
-import { createStore } from './store'
+import { createNodeFs } from './node-fs'
 import { getUpdate, installUpdate } from './update'
 
 // Not over the generic invoke loop below: events, and what preload answers itself.
 type Handlers = Omit<AppApi, 'setupAi' | 'onAiProgress' | 'onUpdate' | 'platform' | 'audioUrl'>
 
 export function registerIpc(logPath: string): void {
-  const store = createStore(app.getPath('userData'))
-  const samples = createSamples(app.getPath('userData'))
+  const userData = app.getPath('userData')
+  const fs = createNodeFs(userData)
+  const appState = createAppState(createStore(fs))
+  const samples = createSamples(fs)
+  const samplesDir = join(userData, SAMPLES_DIR)
   const { content: contentDir, benchmarkWav } = resourcePaths({
     packaged: app.isPackaged,
     resourcesPath: process.resourcesPath,
     appPath: app.getAppPath()
   })
-  const modelsDir = join(app.getPath('userData'), 'models')
+  const modelsDir = join(userData, 'models')
   configureModels(modelsDir, false)
   const transcriber = createTranscriber()
   const pronunciation = createPronunciationScorer()
@@ -52,59 +55,28 @@ export function registerIpc(logPath: string): void {
   let aiStatus: Promise<AiStatus> = setup.status()
   let setupRun: Promise<AiStatus> | null = null
   let freeSpeak: { path: string; ev: ReturnType<typeof createFreeSpeakEvaluator> } | null = null
-  let state: AppState | null = null
-  const current = async (): Promise<AppState> => (state ??= (await store.load()).state)
 
   const handlers: Handlers = {
     loadCourse: () => loadCourse(contentDir),
     async loadState() {
-      const r = await store.load()
-      state = r.state
-      return r
+      const r = await appState.load()
+      // The store names the backup inside userData; the person needs the full path.
+      return r.recoveredFrom ? { ...r, recoveredFrom: join(userData, r.recoveredFrom) } : r
     },
-    async createProfile(name: string) {
-      const trimmed = name.trim()
-      if (!trimmed) throw new Error('Nome do perfil não pode ser vazio')
-      const s = await current()
-      const profile = { id: randomUUID(), name: trimmed, createdAt: new Date().toISOString() }
-      s.profiles.push(profile)
-      await store.save(s)
-      return profile
-    },
-    async saveProgress(progress: ProfileProgress) {
-      const s = await current()
-      if (!s.profiles.some((p) => p.id === progress.profileId)) {
-        throw new Error(`Perfil desconhecido: ${progress.profileId}`)
-      }
-      s.progress[progress.profileId] = progress
-      await store.save(s)
-    },
+    createProfile: appState.createProfile,
+    saveProgress: appState.saveProgress,
     async ensureMic() {
       return process.platform === 'darwin'
         ? systemPreferences.askForMediaAccess('microphone')
         : true
     },
     async transcribe(wav: Uint8Array, expected?: string, hint?: string) {
-      let samples: Float32Array
-      try {
-        samples = decodeWav(wav).samples
-      } catch (e) {
-        return { ok: false, reason: 'failed', message: String(e) }
-      }
       const { tier, pronunciationEnabled } = await aiStatus
-      // A biased transcript cannot hide mispronunciations: pronunciation is scored from the audio below.
-      const r = await transcriber.transcribe(samples, {
-        model: tier ? STT_BY_TIER[tier] : undefined,
-        prompt: expected?.trim() || hint
+      return transcribeClip(wav, expected, hint, {
+        transcribe: (samples, prompt) =>
+          transcriber.transcribe(samples, { model: tier ? STT_BY_TIER[tier] : undefined, prompt }),
+        score: pronunciationEnabled ? pronunciation.score : undefined
       })
-      if (!r.ok || !expected?.trim() || !pronunciationEnabled) return r
-      try {
-        const p = await pronunciation.score(samples, expected)
-        return p ? { ...r, pronunciation: p } : r
-      } catch (e) {
-        console.warn('pronunciation failed', e) // guidance only: never fails the transcription
-        return r
-      }
     },
     async evaluateFreeSpeak(input) {
       const { tier } = await aiStatus
@@ -124,8 +96,8 @@ export function registerIpc(logPath: string): void {
     setSaveSamples: (on: boolean) => samples.setSaveSamples(on),
     saveSample: (sample: Sample) => samples.save(sample),
     async openSamples() {
-      await mkdir(samples.dir, { recursive: true })
-      const err = await shell.openPath(samples.dir)
+      await mkdir(samplesDir, { recursive: true })
+      const err = await shell.openPath(samplesDir)
       if (err) throw new Error(err)
     },
     deleteSamples: () => samples.remove(),
