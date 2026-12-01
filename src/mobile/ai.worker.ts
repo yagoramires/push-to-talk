@@ -1,10 +1,9 @@
 /// <reference lib="webworker" />
 // Whisper and wav2vec2 off the UI thread. Models live in the Cache API; the ORT wasm ships in the APK.
-import { AutoModelForCTC, Wav2Vec2FeatureExtractor, env } from '@huggingface/transformers'
-import type { PronunciationResult } from '../shared/api'
+import { env } from '@huggingface/transformers'
+import { downloadHfModel } from '../shared/ai/download'
+import { createPronScorer } from '../shared/ai/pronunciation'
 import { cleanTranscript, loadWhisper, type Loaded } from '../shared/ai/whisper'
-import { ctcGreedyDecode, scoreWords, tokenizeIpa } from '../shared/ai/phonemes'
-import { normalize } from '../shared/matcher'
 import { PRON_MODEL, STT_BASE } from '../shared/models'
 import type { AiRequest } from './ai-client'
 import { medianRtf } from './tier'
@@ -34,8 +33,6 @@ const MARKER: Record<string, string> = {
   [STT_BASE]: HF(STT_BASE, 'onnx/decoder_model_merged_quantized.onnx'),
   [PRON_MODEL]: HF(PRON_MODEL, 'vocab.json')
 }
-const SAMPLE_RATE = 16000
-const MIN_SECONDS = 0.5
 
 const cache = (): Promise<Cache> => caches.open(env.cacheKey)
 
@@ -60,91 +57,24 @@ const stt = (): Promise<Loaded> =>
     throw e
   }))
 
-type Pron = {
-  heard(samples: Float32Array): Promise<string[]>
-  vocab: Set<string>
-}
-let pron: Promise<Pron> | null = null
-async function loadPron(): Promise<Pron> {
-  const model = await AutoModelForCTC.from_pretrained(PRON_MODEL, { dtype: 'q8' })
-  const extractor = await Wav2Vec2FeatureExtractor.from_pretrained(PRON_MODEL)
-  const tokenToId = await vocab(false)
-  const idToToken: string[] = []
-  for (const [t, id] of Object.entries(tokenToId)) idToToken[id] = t
-  const blankId = tokenToId['<pad>'] ?? 0
-  return {
-    async heard(samples) {
-      const { logits } = await model(await extractor(samples))
-      const [, frames, vocabSize] = logits.dims as number[]
-      return ctcGreedyDecode(
-        logits.data as Float32Array,
-        frames,
-        vocabSize,
-        idToToken,
-        blankId
-      ).filter((t) => !/^<.*>$/.test(t))
-    },
-    vocab: new Set(idToToken.filter((t) => t && !/^<.*>$/.test(t)))
-  }
-}
+const pron = createPronScorer({
+  prepare: async () => {},
+  readVocab: () => vocab(false)
+})
 
-async function score(
-  samples: Float32Array,
-  expectedText: string
-): Promise<PronunciationResult | null> {
-  if (samples.length < MIN_SECONDS * SAMPLE_RATE) return null
-  const l = await (pron ??= loadPron().catch((e) => {
-    pron = null
-    throw e
-  }))
-  const heard = await l.heard(samples)
-  if (heard.length === 0) return null
-  const { phonemize } = await import('phonemizer')
-  const expected: { word: string; phones: string[] }[] = []
-  // Sequential: one espeak WASM instance underneath.
-  for (const word of normalize(expectedText).split(' ').filter(Boolean)) {
-    expected.push({
-      word,
-      phones: tokenizeIpa((await phonemize(word, 'en-us')).join(' '), l.vocab)
-    })
-  }
-  return expected.some((w) => w.phones.length) ? scoreWords(expected, heard) : null
-}
-
-type TotalProgress = { status: string; progress?: number }
-
-async function download(repo: string, onPct: (p: number) => void): Promise<void> {
-  let pct = 0
-  const progress_callback = (i: TotalProgress): void => {
-    if (i.status === 'progress_total' && i.progress !== undefined)
-      onPct((pct = Math.max(pct, i.progress)))
-  }
-  if (repo === PRON_MODEL) {
-    const model = await AutoModelForCTC.from_pretrained(repo, { dtype: 'q8', progress_callback })
-    await model.dispose()
-    await Wav2Vec2FeatureExtractor.from_pretrained(repo, { progress_callback })
-    await vocab(true) // last: marks the model complete
-  } else {
-    const { pipeline } = await import('@huggingface/transformers')
-    const p = await pipeline('automatic-speech-recognition', repo, {
-      dtype: 'q8',
-      progress_callback
-    })
-    await p.dispose()
-  }
-  onPct(100)
-}
+const downloadModel = (repo: string, onPct: (p: number) => void): Promise<void> =>
+  downloadHfModel(repo, onPct, async () => void (await vocab(true))) // last: marks the model complete
 
 async function handle(m: AiRequest, progress: (p: number) => void): Promise<unknown> {
   switch (m.type) {
     case 'has':
       return !!(await (await cache()).match(MARKER[m.repo]))
     case 'download':
-      return download(m.repo, progress)
+      return downloadModel(m.repo, progress)
     case 'transcribe':
       return cleanTranscript(await (await stt()).run(m.samples, m.prompt))
     case 'score':
-      return score(m.samples, m.expected)
+      return pron.score(m.samples, m.expected)
     case 'benchmark': {
       // One warm-up run (loads the model), then the median of 3: the clip is short and noisy.
       const l = await stt()
@@ -160,8 +90,8 @@ async function handle(m: AiRequest, progress: (p: number) => void): Promise<unkn
     }
     case 'dispose': {
       const w = await whisper?.catch(() => null)
-      whisper = pron = null
-      await w?.dispose()
+      whisper = null
+      await Promise.all([w?.dispose(), pron.dispose()])
       return
     }
   }

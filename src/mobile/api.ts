@@ -1,19 +1,20 @@
-import type { AiProgress, AiStatus, AppApi, AppState, UpdateInfo } from '../shared/api'
-import type { ProfileProgress } from '../shared/progress'
+import type { AiProgress, AiStatus, AppApi, UpdateInfo } from '../shared/api'
 import { parseCourse } from '../shared/course-source'
 import { toGB } from '../shared/models'
 import { checkRelease } from '../shared/update'
+import { createSamples } from '../shared/samples'
+import { createAppState, createStore } from '../shared/store'
+import type { TextFs } from '../shared/text-fs'
+import { transcribeClip } from '../shared/transcribe'
 import { decodeWav } from '../shared/wav'
 import { App } from '@capacitor/app'
 import { Browser } from '@capacitor/browser'
 import { Share } from '@capacitor/share'
 import { FileTransfer } from '@capacitor/file-transfer'
 import { createAiClient, type AiClient } from './ai-client'
-import { createCapacitorFs, type TextFs } from './fs'
+import { createCapacitorFs } from './fs'
 import { Llama, createMobileFreeSpeak, createNativeLlm, type NativeLlm } from './llm-native'
-import { createMobileSamples } from './samples'
 import { createMobileSetup, type MobileSetupDeps } from './setup'
-import { createMobileStore } from './store'
 
 type Deps = {
   fs: TextFs
@@ -30,10 +31,8 @@ type Deps = {
 export function createMobileApi(deps: Partial<Deps> = {}): AppApi {
   const doFetch = deps.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a))
   const fs = deps.fs ?? createCapacitorFs()
-  const store = createMobileStore(fs)
-  const samples = createMobileSamples(fs)
-  let state: AppState | null = null
-  const current = async (): Promise<AppState> => (state ??= (await store.load()).state)
+  const appState = createAppState(createStore(fs))
+  const samples = createSamples(fs)
   const getUserMedia = deps.getUserMedia ?? ((c) => navigator.mediaDevices.getUserMedia(c))
 
   const ai = deps.ai ?? createAiClient()
@@ -87,32 +86,9 @@ export function createMobileApi(deps: Partial<Deps> = {}): AppApi {
         }
       })
     },
-    async loadState() {
-      const r = await store.load()
-      state = r.state
-      // Copy like IPC does, so callers cannot mutate the cached state.
-      return { ...r, state: structuredClone(r.state) }
-    },
-    async createProfile(name) {
-      const trimmed = name.trim()
-      if (!trimmed) throw new Error('Nome do perfil não pode ser vazio')
-      const s = await current()
-      const profile = {
-        id: crypto.randomUUID(),
-        name: trimmed,
-        createdAt: new Date().toISOString()
-      }
-      s.profiles.push(profile)
-      await store.save(s)
-      return structuredClone(profile)
-    },
-    async saveProgress(progress: ProfileProgress) {
-      const s = await current()
-      if (!s.profiles.some((p) => p.id === progress.profileId))
-        throw new Error(`Perfil desconhecido: ${progress.profileId}`)
-      s.progress[progress.profileId] = structuredClone(progress)
-      await store.save(s)
-    },
+    loadState: appState.load,
+    createProfile: appState.createProfile,
+    saveProgress: appState.saveProgress,
     async ensureMic() {
       try {
         const stream = await getUserMedia({ audio: true })
@@ -123,31 +99,19 @@ export function createMobileApi(deps: Partial<Deps> = {}): AppApi {
       }
     },
     async transcribe(wav, expected, hint) {
-      let samples: Float32Array
-      try {
-        samples = decodeWav(wav).samples
-      } catch (e) {
-        return { ok: false, reason: 'failed', message: String(e) }
-      }
       const { ready, pronunciationEnabled } = await status()
-      if (!ready.stt)
-        return { ok: false, reason: 'no-model', message: 'A IA ainda não foi preparada.' }
-      let text: string
-      try {
-        // A biased transcript cannot hide mispronunciations: pronunciation is scored from the audio below.
-        text = await ai.transcribe(samples, expected?.trim() || hint)
-      } catch (e) {
-        return { ok: false, reason: 'failed', message: String(e) }
-      }
-      if (!expected?.trim() || !pronunciationEnabled || !ready.pronunciation)
-        return { ok: true, text }
-      try {
-        const p = await ai.score(samples, expected)
-        return p ? { ok: true, text, pronunciation: p } : { ok: true, text }
-      } catch (e) {
-        console.warn('pronunciation failed', e) // guidance only: never fails the transcription
-        return { ok: true, text }
-      }
+      return transcribeClip(wav, expected, hint, {
+        async transcribe(samples, prompt) {
+          if (!ready.stt)
+            return { ok: false, reason: 'no-model', message: 'A IA ainda não foi preparada.' }
+          try {
+            return { ok: true, text: await ai.transcribe(samples, prompt) }
+          } catch (e) {
+            return { ok: false, reason: 'failed', message: String(e) }
+          }
+        },
+        score: pronunciationEnabled && ready.pronunciation ? ai.score : undefined
+      })
     },
     evaluateFreeSpeak: (input) => freeSpeak.evaluate(input),
     aiStatus: () => (aiStatus = setup.status()),

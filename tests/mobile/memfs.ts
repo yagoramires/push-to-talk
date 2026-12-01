@@ -1,4 +1,4 @@
-import type { TextFs } from '../../src/mobile/fs'
+import type { TextFs } from '../../src/shared/text-fs'
 
 export type MemFs = TextFs & { files: Map<string, string | Uint8Array> }
 
