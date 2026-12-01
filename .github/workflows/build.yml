@@ -64,6 +64,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+      # kokoro-js pulls onnxruntime-node 1.21, whose Linux install fetches CUDA binaries that now 404; the app never uses CUDA.
+      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
     steps:
       - uses: actions/checkout@v4
         with:
