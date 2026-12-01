@@ -80,9 +80,14 @@ jobs:
           java-version: 21
       - run: npm ci
       - run: npm test
-      # Gradle installs the NDK and CMake that android/app/build.gradle pins, but only with the licences accepted
-      - name: Android SDK licences
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      # Gradle does not fetch the CMake that android/app/build.gradle pins: install it and the NDK from the versions pinned there
+      - name: Android SDK licences, NDK and CMake
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          NDK=$(sed -n 's/.*ndkVersion "\([^"]*\)".*/\1/p' android/app/build.gradle)
+          CMAKE=$(sed -n 's/.*cmake {.*version "\([^"]*\)".*/\1/p' android/app/build.gradle)
+          "$SDKMANAGER" --install "ndk;$NDK" "cmake;$CMAKE" > /dev/null
 
       - name: Keystore
         run: |
