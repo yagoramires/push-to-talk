@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { ReadableStream } from 'node:stream/web'
+import { downloadHfModel } from '../../shared/ai/download'
 import type { AiProgress, AiStatus, Hardware, Tier } from '../../shared/api'
 import { assertModelSize, createProgress } from '../../shared/setup'
 import { fetchVocab, pronunciationModelReady } from './pronunciation'
@@ -126,39 +127,15 @@ export function createAiSetup(o: {
   return { status, run }
 }
 
-type TotalProgress = { status: string; progress?: number }
-
 /** Real downloads: transformers.js fills its own cache; GGUF is fetched with HTTP Range resume. */
 export function createDownloader(): Downloader {
   return {
     async hf(repo, onPct) {
       const { cacheDir, allowRemote } = modelsConfig()
-      const { env, pipeline, AutoModelForCTC, Wav2Vec2FeatureExtractor } =
-        await import('@huggingface/transformers')
+      const { env } = await import('@huggingface/transformers')
       env.cacheDir = cacheDir
       env.allowRemoteModels = allowRemote
-      let pct = 0
-      const progress_callback = (i: TotalProgress): void => {
-        if (i.status === 'progress_total' && i.progress !== undefined) {
-          onPct((pct = Math.max(pct, i.progress)))
-        }
-      }
-      if (repo === PRON_MODEL) {
-        const model = await AutoModelForCTC.from_pretrained(repo, {
-          dtype: 'q8',
-          progress_callback
-        })
-        await model.dispose()
-        await Wav2Vec2FeatureExtractor.from_pretrained(repo, { progress_callback })
-        await fetchVocab(cacheDir)
-      } else {
-        const p = await pipeline('automatic-speech-recognition', repo, {
-          dtype: 'q8',
-          progress_callback
-        })
-        await p.dispose()
-      }
-      onPct(100)
+      await downloadHfModel(repo, onPct, () => fetchVocab(cacheDir))
     },
     async gguf(m, dest, onPct) {
       const have = existsSync(dest) ? (await stat(dest)).size : 0

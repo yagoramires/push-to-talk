@@ -1,5 +1,6 @@
 import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import type { TextFs } from '../shared/text-fs'
 
 /** TextFs on a folder of the real disk. */
@@ -40,6 +41,6 @@ export function createNodeFs(root: string): TextFs {
         return undefined
       }
     },
-    uri: async (path) => at(path)
+    uri: async (path) => pathToFileURL(at(path)).href
   }
 }
