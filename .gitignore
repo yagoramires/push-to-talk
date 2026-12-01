@@ -17,3 +17,10 @@ android/.gradle
 superpowers/
 /specs/
 /specifications/
+
+# local tooling (graphify, Claude, those guys)
+graphify-out/
+.gitattributes
+.claude/
+.those-guys/
+CLAUDE.md
